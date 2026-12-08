@@ -2,8 +2,11 @@ import {
   applyAnnualBalancePolicy,
   clampManagedLeaveToPolicy,
   getCountryOptions,
+  employeeCountriesMissingHolidayYear,
   getEmployeePublicHolidays,
+  getPublicHolidaysForCountry,
   getMaxAccumulationDays,
+  leaveDaySpan,
   getPolicyDocumentLinks,
   getPolicyForEmployee,
   getSickBalance,
@@ -840,11 +843,17 @@ function monthLeaveTaken(emp, asOfDate) {
   return total;
 }
 
+function countryForEmployee(emp) {
+  return emp?.country || inferCountryFromName(emp?.name) || null;
+}
+
 function collectLeaveSpans(employees, requests) {
   const items = [];
-  for (const emp of employees || []) {
+  const people = employees || [];
+  for (const emp of people) {
+    const country = countryForEmployee(emp);
     for (const tx of emp.transactions || []) {
-      const span = workingDaySpanLocal(tx.dateISO, tx.days);
+      const span = workingDaySpanLocal(tx.dateISO, tx.days, country);
       if (!span) continue;
       items.push({
         name: emp.name || "",
@@ -852,20 +861,28 @@ function collectLeaveSpans(employees, requests) {
         days: Number(tx.days) || 0,
         start: span.start,
         end: span.end,
+        returnDate: span.returnDate,
+        leaveDates: span.leaveDates || [],
         status: "approved",
       });
     }
   }
   for (const req of requests || []) {
     if (!req || req.status !== "pending") continue;
-    const span = workingDaySpanLocal(req.dateISO, req.days);
+    const emp =
+      people.find((person) => person.id === req.employeeId) ||
+      people.find((person) => person.name === req.employeeName);
+    const country = countryForEmployee(emp) || inferCountryFromName(req.employeeName);
+    const span = workingDaySpanLocal(req.dateISO, req.days, country);
     if (!span) continue;
     items.push({
-      name: req.employeeName || "",
+      name: req.employeeName || emp?.name || "",
       type: req.type,
       days: Number(req.days) || 0,
       start: span.start,
       end: span.end,
+      returnDate: span.returnDate,
+      leaveDates: span.leaveDates || [],
       status: "pending",
     });
   }
@@ -881,9 +898,11 @@ function spanContainsDay(span, day) {
 function formatSpanLabel(item) {
   const start = formatDisplayDate(toIsoDateLocal(item.start));
   const end = formatDisplayDate(toIsoDateLocal(item.end));
+  const back = item.returnDate ? formatDisplayDate(toIsoDateLocal(item.returnDate)) : "";
   const range = start === end ? start : `${start} – ${end}`;
+  const backText = back ? `, back ${back}` : "";
   const pending = item.status === "pending" ? " (pending)" : "";
-  return `${item.name} — ${leaveTypeLabel(item.type)} ${Number(item.days).toFixed(2)}d (${range})${pending}`;
+  return `${item.name} — ${leaveTypeLabel(item.type)} ${Number(item.days).toFixed(2)}d (${range}${backText})${pending}`;
 }
 
 function setListContent(el, items, emptyText) {
@@ -926,7 +945,10 @@ function renderDashboard(employees = lastEmployees, requests = lastRequests) {
     ? teamCalendar.leaveRequests
     : lastRequests;
   const spans = collectLeaveSpans(calendarEmployees, calendarRequests);
-  const onLeave = spans.filter((s) => s.status === "approved" && spanContainsDay(s, today));
+  const todayIso = toIsoDateLocal(today);
+  const onLeave = spans.filter(
+    (s) => s.status === "approved" && (s.leaveDates || []).includes(todayIso),
+  );
   const upcoming = spans
     .filter((s) => dateKey(s.start) > dateKey(today) && dateKey(s.start) <= dateKey(horizon))
     .sort((a, b) => dateKey(a.start) - dateKey(b.start));
@@ -1049,6 +1071,15 @@ function renderDashboard(employees = lastEmployees, requests = lastRequests) {
     }
   }
 
+  const holidayGap = employeeCountriesMissingHolidayYear(calendarEmployees, today);
+  if (holidayGap.missing.length) {
+    const names = holidayGap.missing.map((code) => countryLabel(code));
+    alerts.push({
+      className: "alert-warning",
+      text: `${names.join(", ")} ${names.length === 1 ? "is" : "are"} missing ${holidayGap.year} public holidays. From 1 December each year the next year’s dates must be added.`,
+    });
+  }
+
   const seen = new Set();
   const uniqueAlerts = [];
   for (const alert of alerts) {
@@ -1118,6 +1149,8 @@ function renderDashboard(employees = lastEmployees, requests = lastRequests) {
       year: "numeric",
     });
   }
+
+  renderDashboardCalendar(calendarEmployees, spans, today);
 
   if (!teamCalendar && !teamCalendarRefresh) refreshTeamCalendarThenRender();
 }
@@ -1545,20 +1578,171 @@ function toDateOnlyLocal(value) {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
 }
 
-function workingDaySpanLocal(startValue, days) {
-  const startRaw = toDateOnlyLocal(startValue);
-  if (!startRaw) return null;
-  const qty = Number(days) || 0;
-  if (qty <= 0) return null;
-  let start = new Date(startRaw);
-  while (isWeekendDate(start)) start.setDate(start.getDate() + 1);
-  let remaining = Math.max(1, Math.ceil(qty - 1e-9)) - 1;
-  let end = new Date(start);
-  while (remaining > 0) {
-    end.setDate(end.getDate() + 1);
-    if (!isWeekendDate(end)) remaining -= 1;
+function workingDaySpanLocal(startValue, days, country) {
+  return leaveDaySpan(startValue, days, country);
+}
+
+function nameInitials(name) {
+  return String(name || "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((part) => part[0].toUpperCase())
+    .join("")
+    .slice(0, 4);
+}
+
+function renderDashboardCalendar(employees, spans, today) {
+  const grid = document.getElementById("dashboard-calendar-grid");
+  if (!grid) return;
+  const countries = [];
+  const seenCountries = new Set();
+  for (const emp of employees || []) {
+    const code = countryForEmployee(emp);
+    if (!code || seenCountries.has(code)) continue;
+    seenCountries.add(code);
+    countries.push(code);
   }
-  return { start, end };
+  const holidaysByDate = new Map();
+  for (const code of countries) {
+    for (const holiday of getPublicHolidaysForCountry(code)) {
+      const list = holidaysByDate.get(holiday.date) || [];
+      list.push(holiday);
+      holidaysByDate.set(holiday.date, list);
+    }
+  }
+  const leaveByDate = new Map();
+  const todayIso = toIsoDateLocal(today);
+  for (const span of spans || []) {
+    if (span.status !== "approved" && span.status !== "pending") continue;
+    if (!span.end || dateKey(span.end) < dateKey(today)) continue;
+    for (const iso of span.leaveDates || []) {
+      if (iso < todayIso) continue;
+      const list = leaveByDate.get(iso) || [];
+      list.push(span);
+      leaveByDate.set(iso, list);
+    }
+  }
+  const months = [
+    new Date(today.getFullYear(), today.getMonth(), 1),
+    new Date(today.getFullYear(), today.getMonth() + 1, 1),
+  ];
+  grid.replaceChildren();
+  for (const monthStart of months) {
+    grid.appendChild(buildLeaveMonth(monthStart, holidaysByDate, leaveByDate, todayIso));
+  }
+}
+
+function buildLeaveMonth(monthStart, holidaysByDate, leaveByDate, todayIso) {
+  const wrap = document.createElement("section");
+  wrap.className = "leave-cal-month";
+  const title = document.createElement("div");
+  title.className = "leave-cal-month-title";
+  title.textContent = monthStart.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  wrap.appendChild(title);
+
+  const table = document.createElement("table");
+  table.className = "leave-cal-table";
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const label of ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  const year = monthStart.getFullYear();
+  const month = monthStart.getMonth();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const lead = (monthStart.getDay() + 6) % 7;
+  let row = document.createElement("tr");
+  for (let i = 0; i < lead; i += 1) row.appendChild(document.createElement("td"));
+  for (let day = 1; day <= daysInMonth; day += 1) {
+    if (row.children.length === 7) {
+      tbody.appendChild(row);
+      row = document.createElement("tr");
+    }
+    const date = new Date(year, month, day);
+    const iso = toIsoDateLocal(date);
+    const holidays = holidaysByDate.get(iso) || [];
+    const weekend = isWeekendDate(date);
+    const amber = weekend || holidays.length > 0;
+    const people = [];
+    const seenNames = new Set();
+    for (const span of leaveByDate.get(iso) || []) {
+      if (!span.name || seenNames.has(span.name)) continue;
+      seenNames.add(span.name);
+      people.push(span);
+    }
+    const shown = people.slice(0, 3);
+    const blue = shown.length > 0;
+    const cell = document.createElement("td");
+    cell.className = "leave-cal-day";
+    if (iso === todayIso) cell.classList.add("is-today");
+    const titles = [];
+    if (holidays.length) {
+      titles.push(
+        `Public holiday — ${holidays
+          .map((holiday) => `${holiday.countryName}: ${holiday.name}`)
+          .join("; ")}`,
+      );
+    } else if (weekend) {
+      titles.push("Weekend");
+    }
+    if (people.length) {
+      titles.push(
+        people
+          .map((span) => `${span.name}${span.status === "pending" ? " (pending)" : ""}`)
+          .join(", "),
+      );
+    }
+    if (titles.length) cell.title = titles.join(". ");
+    const codes = [...new Set(holidays.map((holiday) => holiday.country))].sort();
+    const initials = shown.map((span) => nameInitials(span.name)).filter(Boolean);
+    if (amber && blue) {
+      cell.classList.add("is-split");
+      const top = document.createElement("div");
+      top.className = "leave-cal-amber";
+      top.textContent = [String(day), codes.join(" ")].filter(Boolean).join(" ");
+      const bottom = document.createElement("div");
+      bottom.className = "leave-cal-blue";
+      bottom.textContent = initials.join(" ");
+      cell.appendChild(top);
+      cell.appendChild(bottom);
+    } else if (amber) {
+      cell.classList.add("is-amber");
+      const number = document.createElement("div");
+      number.className = "leave-cal-num";
+      number.textContent = String(day);
+      cell.appendChild(number);
+      if (codes.length) {
+        const code = document.createElement("div");
+        code.className = "leave-cal-codes";
+        code.textContent = codes.join(" ");
+        cell.appendChild(code);
+      }
+    } else if (blue) {
+      cell.classList.add("is-blue");
+      const number = document.createElement("div");
+      number.className = "leave-cal-num";
+      number.textContent = String(day);
+      const who = document.createElement("div");
+      who.className = "leave-cal-initials";
+      who.textContent = initials.join(" ");
+      cell.appendChild(number);
+      cell.appendChild(who);
+    } else {
+      cell.textContent = String(day);
+    }
+    row.appendChild(cell);
+  }
+  while (row.children.length > 0 && row.children.length < 7) row.appendChild(document.createElement("td"));
+  if (row.children.length) tbody.appendChild(row);
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  return wrap;
 }
 
 function rangesOverlapLocal(a, b) {
@@ -1566,13 +1750,13 @@ function rangesOverlapLocal(a, b) {
   return a.start.getTime() <= b.end.getTime() && b.start.getTime() <= a.end.getTime();
 }
 
-function findLeaveClashesLocal({ employeeId, dateISO, days, employeeTransactions, leaveRequests }) {
-  const proposed = workingDaySpanLocal(dateISO, days);
+function findLeaveClashesLocal({ employeeId, dateISO, days, country, employeeTransactions, leaveRequests }) {
+  const proposed = workingDaySpanLocal(dateISO, days, country);
   if (!proposed) return [];
   const clashes = [];
   for (const tx of employeeTransactions || []) {
     if (!tx?.dateISO) continue;
-    const span = workingDaySpanLocal(tx.dateISO, tx.days);
+    const span = workingDaySpanLocal(tx.dateISO, tx.days, country);
     if (!rangesOverlapLocal(proposed, span)) continue;
     clashes.push({
       type: tx.type,
@@ -1584,7 +1768,7 @@ function findLeaveClashesLocal({ employeeId, dateISO, days, employeeTransactions
   }
   for (const req of leaveRequests || []) {
     if (!req || req.employeeId !== employeeId || req.status !== "pending") continue;
-    const span = workingDaySpanLocal(req.dateISO, req.days);
+    const span = workingDaySpanLocal(req.dateISO, req.days, country);
     if (!rangesOverlapLocal(proposed, span)) continue;
     clashes.push({
       type: req.type,
@@ -1678,6 +1862,7 @@ function setupLeaveForm() {
       employeeId,
       dateISO,
       days,
+      country: emp.country || inferCountryFromName(emp.name),
       employeeTransactions: emp.transactions || [],
       leaveRequests: existingRequests,
     });

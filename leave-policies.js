@@ -2,18 +2,27 @@
 // Edit policy/annual-leave-policy.json and the source document in policy/ for this system alone.
 
 const POLICY_URL = "/policy/annual-leave-policy.json";
+const HOLIDAY_URL = "/policy/public-holidays.json";
 
 let policyConfig = null;
+let publicHolidayConfig = null;
 
 export async function initLeavePolicies() {
-  if (policyConfig) return policyConfig;
+  if (policyConfig && publicHolidayConfig) return policyConfig;
 
-  const res = await fetch(POLICY_URL, { cache: "no-store" });
-  if (!res.ok) {
-    throw new Error(`Failed to load leave policy (${res.status})`);
+  const [policyRes, holidayRes] = await Promise.all([
+    fetch(POLICY_URL, { cache: "no-store" }),
+    fetch(HOLIDAY_URL, { cache: "no-store" }),
+  ]);
+  if (!policyRes.ok) {
+    throw new Error(`Failed to load leave policy (${policyRes.status})`);
+  }
+  if (!holidayRes.ok) {
+    throw new Error(`Failed to load public holidays (${holidayRes.status})`);
   }
 
-  policyConfig = await res.json();
+  policyConfig = await policyRes.json();
+  publicHolidayConfig = await holidayRes.json();
   return policyConfig;
 }
 
@@ -36,6 +45,11 @@ export function getPolicyVersion() {
 export function usePolicyConfig(config) {
   policyConfig = config;
   return policyConfig;
+}
+
+export function usePublicHolidayConfig(config) {
+  publicHolidayConfig = config;
+  return publicHolidayConfig;
 }
 
 export function getCountries() {
@@ -87,25 +101,65 @@ function getRulesForCountry(country) {
   return config.countries[country] || null;
 }
 
+function holidayListForCountry(country) {
+  const entry = publicHolidayConfig?.countries?.[country];
+  const holidays = entry?.holidays;
+  if (!country || !Array.isArray(holidays)) return [];
+  const rules = policyConfig?.countries?.[country];
+  return holidays
+    .filter((holiday) => holiday && holiday.date && holiday.name)
+    .map((holiday) => ({
+      date: String(holiday.date).slice(0, 10),
+      name: String(holiday.name),
+      provisional: holiday.provisional === true,
+      country,
+      countryName: entry.name || rules?.name || country,
+    }));
+}
+
 /**
- * 2026 public holidays for an employee, from the country already stored on
+ * Public holidays for one country from policy/public-holidays.json.
+ * No stored country means no holidays.
+ */
+export function getPublicHolidaysForCountry(country) {
+  return holidayListForCountry(country);
+}
+
+/**
+ * Public holidays for an employee, from the country already stored on
  * the employee or in employeeCountryByName. No country means no holidays.
  */
 export function getEmployeePublicHolidays(emp) {
-  if (!policyConfig || !emp) return [];
+  if (!emp) return [];
   const country = emp.country || inferCountryFromName(emp.name);
   if (!country) return [];
-  const rules = policyConfig.countries?.[country];
-  if (!rules || !Array.isArray(rules.publicHolidays)) return [];
-  return rules.publicHolidays
-    .filter((holiday) => holiday && holiday.date && holiday.name)
-    .map((holiday) => ({
-      date: String(holiday.date),
-      name: String(holiday.name),
-      country,
-      countryName: rules.name || country,
-      employeeName: emp.name || "",
-    }));
+  return holidayListForCountry(country).map((holiday) => ({
+    ...holiday,
+    employeeName: emp.name || "",
+  }));
+}
+
+/**
+ * December checks next year. January to November check the current year.
+ * Missing means that year's dates are not stored for an employee country.
+ */
+export function employeeCountriesMissingHolidayYear(employees, asOfDate = new Date()) {
+  const asOf = parseLocalDate(asOfDate) || new Date();
+  const year = asOf.getMonth() === 11 ? asOf.getFullYear() + 1 : asOf.getFullYear();
+  const codes = [];
+  const seen = new Set();
+  for (const emp of employees || []) {
+    const country = emp?.country || inferCountryFromName(emp?.name);
+    if (!country || seen.has(country)) continue;
+    seen.add(country);
+    codes.push(country);
+  }
+  const missing = [];
+  for (const code of codes) {
+    const stored = holidayListForCountry(code).some((holiday) => holiday.date.startsWith(`${year}-`));
+    if (!stored) missing.push(code);
+  }
+  return { year, missing };
 }
 
 export function getStatutoryAnnualDaysPerYear(emp, asOfDate = new Date()) {
@@ -345,20 +399,61 @@ function isWeekend(date) {
   return day === 0 || day === 6;
 }
 
-/** Mon–Fri span for a leave booking. Matches the overlap helper. */
-function workingDaySpan(startValue, days) {
+function isoDate(date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function holidayDateSet(country) {
+  return new Set(holidayListForCountry(country).map((holiday) => holiday.date));
+}
+
+function isSkippedLeaveDay(date, holidayDates) {
+  return isWeekend(date) || holidayDates.has(isoDate(date));
+}
+
+/**
+ * First day plus stored leave days. Weekends and that country's public holidays
+ * are skipped and do not use a leave day. Matches workingDaySpan in lib/leaveOverlap.js.
+ * end is the last counted day. returnDate is the next day that is not skipped.
+ * Fractional days occupy a whole day (ceil). The stored days value is unchanged.
+ */
+export function leaveDaySpan(startValue, days, country) {
   const startRaw = parseLocalDate(startValue);
   const qty = Number(days) || 0;
   if (!startRaw || qty <= 0) return null;
-  const start = new Date(startRaw);
-  while (isWeekend(start)) start.setDate(start.getDate() + 1);
-  let remaining = Math.max(1, Math.ceil(qty - 1e-9)) - 1;
-  const end = new Date(start);
-  while (remaining > 0) {
-    end.setDate(end.getDate() + 1);
-    if (!isWeekend(end)) remaining -= 1;
+  const needed = Math.max(1, Math.ceil(qty - 1e-9));
+  const holidays = holidayDateSet(country);
+  const maxWalk = 3660;
+  let guard = 0;
+  const cursor = new Date(startRaw);
+  while (isSkippedLeaveDay(cursor, holidays)) {
+    cursor.setDate(cursor.getDate() + 1);
+    guard += 1;
+    if (guard > maxWalk) return null;
   }
-  return { start, end, days: qty };
+  const start = new Date(cursor);
+  const leaveDates = [isoDate(start)];
+  let counted = 1;
+  const end = new Date(start);
+  while (counted < needed) {
+    end.setDate(end.getDate() + 1);
+    guard += 1;
+    if (guard > maxWalk) break;
+    if (!isSkippedLeaveDay(end, holidays)) {
+      counted += 1;
+      leaveDates.push(isoDate(end));
+    }
+  }
+  const returnDate = new Date(end);
+  do {
+    returnDate.setDate(returnDate.getDate() + 1);
+    guard += 1;
+    if (guard > maxWalk) break;
+  } while (isSkippedLeaveDay(returnDate, holidays));
+  return { start, end, returnDate, days: qty, leaveDates };
 }
 
 export function getSickLeaveRules(emp) {
@@ -433,13 +528,13 @@ function sickDaysInWindow(transactions, window, asOfDate) {
   return round2(total);
 }
 
-function sickEpisodes(transactions, anchor, asOfDate) {
+function sickEpisodes(transactions, anchor, asOfDate, country) {
   const items = [];
   const anchorKey = dateKeyOf(anchor);
   const asOfKey = dateKeyOf(asOfDate);
   for (const tx of transactions) {
     if (tx?.type !== "sick") continue;
-    const span = workingDaySpan(tx.dateISO, tx.days);
+    const span = leaveDaySpan(tx.dateISO, tx.days, country);
     if (!span) continue;
     const key = dateKeyOf(span.start);
     if (key < anchorKey || key > asOfKey) continue;
@@ -492,7 +587,8 @@ export function getSickBalance(emp, asOfDate = new Date()) {
     const gap = Number(rules.episodeGapDays);
     const gapDays = Number.isFinite(gap) ? gap : 3;
     const episodes = [];
-    for (const item of sickEpisodes(txs, anchor, asOf)) {
+    const country = emp.country || inferCountryFromName(emp.name);
+    for (const item of sickEpisodes(txs, anchor, asOf, country)) {
       const last = episodes[episodes.length - 1];
       if (last && calendarDaysBetween(last.end, item.start) <= gapDays) {
         last.days = round2(last.days + item.days);

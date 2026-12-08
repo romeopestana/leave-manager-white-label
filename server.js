@@ -687,6 +687,7 @@ app.post("/api/leave-requests", requireAuth, requireRole("admin", "employee", "e
       employeeId,
       dateISO,
       days,
+      country: emp.country,
       employeeTransactions: emp.transactions || [],
       leaveRequests: leaveRequests.listLeaveRequests(),
     });

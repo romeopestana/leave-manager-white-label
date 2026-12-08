@@ -682,6 +682,111 @@
         margin-top: 24px;
       }
 
+      .leave-calendar {
+        margin-top: 24px;
+      }
+
+      .leave-calendar > summary {
+        cursor: pointer;
+        width: fit-content;
+      }
+
+      .leave-calendar-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 16px;
+        margin-top: 12px;
+      }
+
+      .leave-cal-month-title {
+        font-size: 13px;
+        font-weight: 700;
+        color: #616372;
+        margin-bottom: 8px;
+      }
+
+      .leave-cal-table {
+        width: 100%;
+        border-collapse: collapse;
+        table-layout: fixed;
+      }
+
+      .leave-cal-table th,
+      .leave-cal-table td {
+        border: 1px solid var(--border-subtle);
+        text-align: center;
+        font-size: 11px;
+        color: #616372;
+        background: #ffffff;
+        vertical-align: middle;
+        height: 48px;
+        padding: 2px;
+      }
+
+      .leave-cal-table th {
+        height: auto;
+        font-weight: 700;
+        padding: 6px 2px;
+      }
+
+      .leave-cal-day.is-amber {
+        background: #f4b942;
+        color: #3d2a00;
+      }
+
+      .leave-cal-day.is-blue {
+        background: #1d4ed8;
+        color: #ffffff;
+      }
+
+      .leave-cal-day.is-split {
+        padding: 0;
+        background: #ffffff;
+      }
+
+      .leave-cal-amber,
+      .leave-cal-blue {
+        min-height: 22px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 2px;
+        line-height: 1.2;
+      }
+
+      .leave-cal-amber {
+        background: #f4b942;
+        color: #3d2a00;
+      }
+
+      .leave-cal-blue {
+        background: #1d4ed8;
+        color: #ffffff;
+      }
+
+      .leave-cal-num,
+      .leave-cal-codes,
+      .leave-cal-initials {
+        line-height: 1.2;
+      }
+
+      .leave-cal-day.is-today {
+        box-shadow: inset 0 0 0 2px var(--accent);
+      }
+
+      .field-hint {
+        margin: 6px 0 0;
+        font-size: 12px;
+        line-height: 1.4;
+        color: #616372;
+      }
+
+      @media (max-width: 800px) {
+        .leave-calendar-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
       @media (max-width: 1100px) {
         .dashboard-stats {
           grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -844,6 +949,10 @@
                 </ul>
               </div>
             </div>
+            <details class="leave-calendar" id="dashboard-calendar" open>
+              <summary class="dashboard-section-title">Leave calendar</summary>
+              <div id="dashboard-calendar-grid" class="leave-calendar-grid"></div>
+            </details>
           </section>
 
           <section class="card card-panel app-panel" id="admin-employee-create-panel">
@@ -1027,7 +1136,7 @@
                   </select>
                 </div>
                 <div class="field">
-                  <label class="field-label">Working days taken <span>*</span></label>
+                  <label class="field-label">Leave days <span>*</span></label>
                   <input
                     type="number"
                     min="0"
@@ -1038,6 +1147,7 @@
                     inputmode="decimal"
                     required
                   />
+                  <p class="field-hint">Weekends and public holidays in the employee’s country are not counted.</p>
                 </div>
                 <div class="field">
                   <label class="field-label">First day of leave <span>*</span></label>
